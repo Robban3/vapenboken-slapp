@@ -40,8 +40,9 @@ import os
 import re
 import sys
 
+WINDOWS_FIL = "Vapenboken.exe"
 FILER_ATT_SIGNERA = (
-    "Vapenboken.exe",
+    WINDOWS_FIL,
     "Vapenboken-mac-apple-silicon.zip",
     "Vapenboken-mac-intel.zip",
 )
@@ -96,7 +97,9 @@ def _las_nyckel(sokvag: str):
 
 def bygg_manifest(mapp: str, version: str) -> dict:
     """Hashar de byggda filerna. Saknade filer hoppas över med ett besked."""
-    filer = {}
+    from uppdatering import MAC_AVDELNING
+
+    filer, filer_mac = {}, {}
     for namn in FILER_ATT_SIGNERA:
         sokvag = os.path.join(mapp, namn)
         if not os.path.isfile(sokvag):
@@ -104,15 +107,20 @@ def bygg_manifest(mapp: str, version: str) -> dict:
             continue
         with open(sokvag, "rb") as f:
             rått = f.read()
-        filer[namn] = {
+        # Mac-filerna får inte stå bland "filer": se MAC_AVDELNING.
+        avdelning = filer if namn == WINDOWS_FIL else filer_mac
+        avdelning[namn] = {
             "storlek": len(rått),
             "sha256": hashlib.sha256(rått).hexdigest(),
         }
         print(f"  {namn}: {len(rått) / 1048576:.1f} MB  "
-              f"{filer[namn]['sha256'][:16]}…")
+              f"{avdelning[namn]['sha256'][:16]}…")
     if not filer:
-        raise SystemExit(f"FEL: hittade inga byggda filer i {mapp}")
-    return {"version": version, "filer": filer}
+        raise SystemExit(f"FEL: hittade ingen {WINDOWS_FIL} i {mapp}")
+    manifest = {"version": version, "filer": filer}
+    if filer_mac:
+        manifest[MAC_AVDELNING] = filer_mac
+    return manifest
 
 
 def _signera(mapp: str, version: str, nyckelfil: str) -> int:
@@ -162,6 +170,7 @@ def _signera(mapp: str, version: str, nyckelfil: str) -> int:
 # Samma publika repo som butikerna hämtar ifrån. Kallkoden ar privat och
 # ger 404 for alla utan inloggning.
 from uppdatering import SLAPP_REPO as GITHUB_REPO
+from uppdatering import _tls, slapptagg
 API = f"https://api.github.com/repos/{GITHUB_REPO}"
 UPPLADDNING = f"https://uploads.github.com/repos/{GITHUB_REPO}"
 
@@ -187,6 +196,54 @@ def version_ur_tagg(tagg: str) -> str:
     return version
 
 
+def krav_ratt_tagg(tagg: str, version: str) -> None:
+    """
+    Att butiken kommer att hitta filerna under den här taggen.
+
+    Ett signerat släpp med fel tagg är värre än ett osignerat: butiken får
+    notisen, klickar, och får ett fel.
+    """
+    vantad = slapptagg(version)
+    if tagg != vantad:
+        raise SystemExit(
+            f"FEL: släppet heter {tagg}, men butikernas program hämtar från "
+            f"{vantad}.\nHöj APP_VERSION och släpp en ny version i stället "
+            "för att signera det här.")
+
+
+def redan_slappt(version: str, taggar) -> bool:
+    """
+    Om versionen har släppts, även med den gamla formen "v1.7.0-bygge.113".
+
+    Två olika byggen med samma versionsnummer går inte att skilja åt, varken
+    för butiken eller för uppdateringskontrollen. Och skrivs filerna i ett
+    signerat släpp över stämmer inte signaturen längre.
+    """
+    tagg = slapptagg(version)
+    return any(t == tagg or t.startswith(tagg + "-") for t in taggar)
+
+
+def _kontrollera(version: str) -> int:
+    """
+    För byggkedjan: skriver "slapp=ja" eller "slapp=nej" till GITHUB_OUTPUT.
+    """
+    svar = _api(f"{API}/git/matching-refs/tags/{slapptagg(version)}"
+                "?per_page=100", token=_token())
+    taggar = [r["ref"].removeprefix("refs/tags/") for r in svar]
+    slappt = redan_slappt(version, taggar)
+    if slappt:
+        print(f"::warning::Version {version} är redan släppt, så inget nytt "
+              "släpp skapas. Höj APP_VERSION i app_config.py för att släppa.")
+    else:
+        print(f"Version {version} är inte släppt än.")
+    utfil = os.environ.get("GITHUB_OUTPUT")
+    if utfil:
+        with open(utfil, "a", encoding="utf-8") as f:
+            f.write(f"slapp={'nej' if slappt else 'ja'}\n"
+                    f"tagg={slapptagg(version)}\n")
+    return 0
+
+
 def _api(url: str, token: str = "", data: bytes = None,
          innehallstyp: str = "") -> dict:
     """Ett anrop mot GitHubs API. Token behövs bara för uppladdning."""
@@ -201,7 +258,8 @@ def _api(url: str, token: str = "", data: bytes = None,
         huvuden["Content-Type"] = innehallstyp
     begaran = urllib.request.Request(url, data=data, headers=huvuden)
     try:
-        with urllib.request.urlopen(begaran, timeout=120) as svar:
+        with urllib.request.urlopen(begaran, timeout=120,
+                                    context=_tls()) as svar:
             rått = svar.read()
     except urllib.error.HTTPError as e:
         kropp = e.read().decode("utf-8", "replace")[:300]
@@ -225,7 +283,8 @@ def _radera_tillgang(tillgangs_id: int, token: str) -> None:
                  "Authorization": f"Bearer {token}",
                  "User-Agent": "Vapenboken-slapp"})
     try:
-        urllib.request.urlopen(begaran, timeout=60).read()
+        urllib.request.urlopen(begaran, timeout=60,
+                               context=_tls()).read()
     except urllib.error.HTTPError as e:
         raise SystemExit(
             f"FEL: kunde inte ta bort den gamla filen ({e.code}). "
@@ -240,7 +299,8 @@ def _hamta_tillgang(url: str, mal: str) -> int:
     begaran = urllib.request.Request(url, headers={
         "Accept": "application/octet-stream",
         "User-Agent": "Vapenboken-slapp"})
-    with urllib.request.urlopen(begaran, timeout=300) as svar, \
+    with urllib.request.urlopen(begaran, timeout=300,
+                                context=_tls()) as svar, \
             open(mal, "wb") as f:
         while True:
             bit = svar.read(1024 * 256)
@@ -282,6 +342,7 @@ def _slapp(tagg: str, nyckelfil: str, mapp: str = "") -> int:
     tagg = slapp["tag_name"]
     version = version_ur_tagg(tagg)
     print(f"  {tagg}  (version {version})")
+    krav_ratt_tagg(tagg, version)
 
     tillgangar = {a["name"]: a for a in slapp.get("assets", [])}
     saknas = [n for n in FILER_ATT_SIGNERA if n not in tillgangar]
@@ -355,7 +416,7 @@ def main(argv=None) -> int:
     r = under.add_parser(
         "slapp", help="hämta, signera och ladda upp i ett steg")
     r.add_argument("--tagg", default="",
-                   help="vilket släpp, t.ex. v1.6.1-bygge.87 "
+                   help="vilket släpp, t.ex. v1.8.0 "
                         "(standard: det senaste)")
     r.add_argument("--nyckel", required=True, help="den privata nyckelfilen")
     r.add_argument("--mapp", default="",
@@ -366,7 +427,13 @@ def main(argv=None) -> int:
     s.add_argument("--version", required=True, help="versionen släppet gäller")
     s.add_argument("--nyckel", required=True, help="den privata nyckelfilen")
 
+    k = under.add_parser(
+        "kontrollera", help="om versionen redan är släppt (byggkedjan)")
+    k.add_argument("--version", required=True)
+
     args = tolk.parse_args(argv)
+    if args.kommando == "kontrollera":
+        return _kontrollera(args.version)
     if args.kommando == "nyckel":
         return _skapa_nyckel(args.ut)
     if args.kommando == "slapp":
