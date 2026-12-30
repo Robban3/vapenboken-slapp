@@ -56,6 +56,21 @@ _SLAPP_BAS = f"https://github.com/{SLAPP_REPO}/releases"
 UPPDATERINGS_URL = f"{_SLAPP_BAS}/latest/download/manifest.json"
 SIGNATUR_URL = f"{_SLAPP_BAS}/latest/download/manifest.json.sig"
 
+
+def slapptagg(version: str) -> str:
+    """
+    Taggen ett släpp av den här versionen MÅSTE ha.
+
+    Butikens program bygger nedladdningsadressen ur versionsnumret i
+    manifestet. Byggkedjan satte förr taggen "v1.7.0-bygge.113" medan
+    programmet letade under "v1.7.0", så varje uppdatering hade fått 404.
+    Byggkedjan, signeringsverktyget och las_hem använder därför alla den här
+    funktionen. Formen kan inte ändras i efterhand: den sitter i de program
+    som redan är installerade.
+    """
+    return f"v{version}"
+
+
 # Utgivarens publika Ed25519-nyckel, hex. Den PRIVATA halvan finns bara hos
 # utgivaren, på en maskin som inte är en byggserver — ligger den i CI är
 # CI-intrång samma sak som flottan komprometterad.
@@ -162,7 +177,10 @@ def krav_manifestform(manifest) -> dict:
     filer = manifest.get("filer")
     if not isinstance(filer, dict) or not filer:
         raise UppdateringsFel("Manifestet listar inga filer.")
-    for namn, post in filer.items():
+    filer_mac = manifest.get(MAC_AVDELNING, {})
+    if not isinstance(filer_mac, dict):
+        raise UppdateringsFel("Manifestets Mac-filer har fel form.")
+    for namn, post in [*filer.items(), *filer_mac.items()]:
         # Kontrollen görs tecken för tecken, inte med os.path.basename.
         # basename följer plattformen: på Linux är omvänt snedstreck ett
         # vanligt tecken, så "..\\Vapenboken.exe" gled igenom där men hade
@@ -187,6 +205,27 @@ def krav_manifestform(manifest) -> dict:
     return manifest
 
 
+# Mac-filerna står i en egen avdelning av manifestet, inte bland "filer".
+#
+# Till och med 1.7.0 kunde programmet inte packa upp en zip: det lade
+# zip-filen där själva programmet ska ligga, och appen gick sönder. De
+# versionerna är installerade och läser bara "filer". Hittar de ingen
+# Mac-fil där säger de ifrån i loggen och rör ingenting. Flytta därför
+# aldrig tillbaka Mac-filerna till "filer".
+MAC_AVDELNING = "filer_mac"
+
+
+def ar_mac() -> bool:
+    return sys.platform == "darwin"
+
+
+def filer_for_denna_plattform(manifest: dict) -> dict:
+    """Den avdelning av manifestet som gäller den här datorn."""
+    if ar_mac():
+        return manifest.get(MAC_AVDELNING, {})
+    return manifest["filer"]
+
+
 def filnamn_for_denna_plattform() -> str:
     """
     Vilken fil i manifestet som hör till den här datorn.
@@ -196,7 +235,7 @@ def filnamn_for_denna_plattform() -> str:
     """
     if sys.platform == "win32":
         return "Vapenboken.exe"
-    if sys.platform == "darwin":
+    if ar_mac():
         import platform
         if platform.machine() == "arm64":
             return "Vapenboken-mac-apple-silicon.zip"
@@ -206,6 +245,26 @@ def filnamn_for_denna_plattform() -> str:
 
 
 # ── Hämtning ─────────────────────────────────────────
+
+
+def _tls():
+    """
+    Systemets rotcertifikat, plus de som följer med programmet.
+
+    Python på Mac letar rotcertifikaten i sin egen installationsmapp. Den
+    mappen finns på byggmaskinen men inte hos butiken, så utan certifi kan
+    den paketerade Mac-appen inte öppna en enda https-anslutning. På Windows
+    används systemets certifikat, och de medföljande skadar inte.
+    """
+    import ssl
+
+    sammanhang = ssl.create_default_context()
+    try:
+        import certifi
+        sammanhang.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass   # signeringsverktyget körs utan certifi; systemets får räcka
+    return sammanhang
 
 
 def _hamta(url: str, max_byte: int) -> bytes:
@@ -223,7 +282,8 @@ def _hamta(url: str, max_byte: int) -> bytes:
         "Accept": "application/octet-stream",
     })
     try:
-        with urllib.request.urlopen(begaran, timeout=TIDSGRANS_SEK) as svar:
+        with urllib.request.urlopen(begaran, timeout=TIDSGRANS_SEK,
+                                    context=_tls()) as svar:
             data = svar.read(max_byte + 1)
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise UppdateringsFel(f"Kunde inte nå {url}: {e}") from e
@@ -400,6 +460,9 @@ def byt_ut_programfil(ny_fil: str) -> str:
     if not ar_paketerad():
         raise UppdateringsFel(
             "Programmet körs ur källkoden. Det finns ingen exe att byta ut.")
+    if ar_mac():
+        raise UppdateringsFel(
+            "På Mac är programmet en mapp och kan inte bytas ut som en fil.")
     nuvarande = programfil()
     if not os.path.isfile(ny_fil):
         raise UppdateringsFel(f"Hittar inte den nedladdade filen {ny_fil}.")
@@ -437,6 +500,81 @@ def byt_ut_programfil(ny_fil: str) -> str:
     return gammal
 
 
+# ── Mac: packa upp och lägg fram ─────────────────────
+
+# I datamappen, inte i Hämtade filer: dit kräver macOS ett eget medgivande.
+MAC_MAPP = "ny-version"
+MAC_APP = "Vapenboken.app"
+
+
+def packa_upp_mac(zipfil: str, mapp: str) -> str:
+    """
+    Packar upp den hämtade appen i mapp/ny-version. Returnerar appens sökväg.
+
+    Butiken drar själv in den i mappen Program. Den installerade appen rörs
+    aldrig härifrån, så ett fel på vägen kan inte lämna butiken utan program.
+
+    ditto och inte zipfile: zipfile tappar körrättigheterna och de symboliska
+    länkarna i appen, och då startar den inte.
+    """
+    import shutil
+    import subprocess
+
+    mal = os.path.join(mapp, MAC_MAPP)
+    app = os.path.join(mal, MAC_APP)
+    try:
+        if os.path.isdir(mal):
+            shutil.rmtree(mal)
+        os.makedirs(mal)
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", zipfil, mal],
+                       check=True, capture_output=True, timeout=120)
+        if not os.access(os.path.join(app, "Contents", "MacOS", "Vapenboken"),
+                         os.X_OK):
+            raise UppdateringsFel(
+                "Den hämtade filen innehåller inget program som går att "
+                "starta.")
+    except (OSError, subprocess.SubprocessError) as e:
+        shutil.rmtree(mal, ignore_errors=True)
+        raise UppdateringsFel(
+            f"Kunde inte packa upp den nya versionen: {e}") from e
+    except UppdateringsFel:
+        shutil.rmtree(mal, ignore_errors=True)
+        raise
+    finally:
+        try:
+            os.unlink(zipfil)
+        except OSError:
+            pass
+    return app
+
+
+def visa_i_finder(sokvag: str) -> bool:
+    """Öppnar Finder med filen markerad."""
+    import subprocess
+    try:
+        return subprocess.run(["/usr/bin/open", "-R", sokvag],
+                              capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def stada_mac_mapp(mapp: str) -> bool:
+    """
+    Tar bort en framlagd version vid uppstart. Notisen kommer tillbaka om
+    den aldrig lades in. Körs programmet inifrån mappen rörs den inte.
+    """
+    import shutil
+
+    mal = os.path.join(mapp, MAC_MAPP)
+    if not ar_mac() or not ar_paketerad() or not os.path.isdir(mal):
+        return False
+    if os.path.realpath(programfil()).startswith(
+            os.path.realpath(mal) + os.sep):
+        return False
+    shutil.rmtree(mal, ignore_errors=True)
+    return not os.path.exists(mal)
+
+
 # ── Hela kontrollen, som uppstarten använder den ─────
 
 
@@ -450,11 +588,13 @@ class Uppdatering:
 
     @property
     def storlek(self) -> int:
-        return self.manifest["filer"][self.filnamn]["storlek"]
+        return filer_for_denna_plattform(
+            self.manifest)[self.filnamn]["storlek"]
 
     @property
     def sha256(self) -> str:
-        return self.manifest["filer"][self.filnamn]["sha256"]
+        return filer_for_denna_plattform(
+            self.manifest)[self.filnamn]["sha256"]
 
     def __repr__(self):
         return f"<Uppdatering {self.version} {self.filnamn}>"
@@ -472,7 +612,7 @@ def kolla_efter_uppdatering(nuvarande_version: str, *, hamtare=None):
     if not ar_nyare(manifest["version"], nuvarande_version):
         return None
     filnamn = filnamn_for_denna_plattform()
-    if filnamn not in manifest["filer"]:
+    if filnamn not in filer_for_denna_plattform(manifest):
         raise UppdateringsFel(
             f"Den nya versionen {manifest['version']} saknar en fil för den "
             "här datorn.")
@@ -493,7 +633,7 @@ def las_hem(uppdatering: Uppdatering, mapp: str, *, hamtare=None) -> str:
         raise UppdateringsFel(
             f"Filen i manifestet heter {uppdatering.filnamn}, väntade "
             f"{vantat}.")
-    url = f"{_SLAPP_BAS}/download/v{uppdatering.version}/{vantat}"
+    url = f"{_SLAPP_BAS}/download/{slapptagg(uppdatering.version)}/{vantat}"
     mal = os.path.join(mapp, vantat + NY_SUFFIX)
     return hamta_fil(url, uppdatering.sha256, uppdatering.storlek, mal,
                      hamtare=hamtare)
